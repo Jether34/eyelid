@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mediapipe_vision/mediapipe_vision.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'metric_depth.dart';
 
 const _lime = Color(0xFF48FF3B);
 const _cyan = Color(0xFF32E4DD);
@@ -62,6 +64,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     with WidgetsBindingObserver {
   CameraController? _camera;
   ObjectDetector? _detector;
+  MetricDepthEstimator? _depthEstimator;
   StreamSubscription<ObjectDetectorResult>? _resultSubscription;
   Timer? _clockTimer;
   Stopwatch? _frameClock;
@@ -71,7 +74,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   bool _paused = false;
   final bool _acceptFrames = true;
   bool _processingFrame = false;
+  bool _depthProcessing = false;
+  String? _depthModelError;
   int _lastSubmittedMs = -1;
+  int _lastDepthSubmittedMs = -10000;
   int _frameWidth = 640;
   int _frameHeight = 480;
   int _rotationDegrees = 0;
@@ -81,6 +87,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   int _exited = 0;
   double? _focalFraction;
   List<_ObjectTrack> _tracks = <_ObjectTrack>[];
+  Map<int, double> _depthMetersById = <int, double>{};
 
   static const _calibrationKey = 'camera_focal_fraction_v1';
 
@@ -119,6 +126,15 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
             if (mounted) setState(() => _error = 'Detector error: $error');
           },
         );
+      }
+
+      if (_depthEstimator == null && _depthModelError == null) {
+        try {
+          _depthEstimator = await MetricDepthEstimator.load();
+        } catch (error) {
+          _depthModelError = error.toString();
+          debugPrint('Metric depth unavailable: $error');
+        }
       }
 
       final cameras = await availableCameras();
@@ -222,6 +238,12 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     _rotationDegrees = _streamRotation(controller);
     try {
       final pixels = _toRgba(image);
+      if (_depthModelError == null &&
+          !_depthProcessing &&
+          elapsed - _lastDepthSubmittedMs >= 700) {
+        _lastDepthSubmittedMs = elapsed;
+        unawaited(_estimateDepth(pixels, image.width, image.height));
+      }
       _detector!.detectAsync(
         VisionImage.fromPixels(
           pixels: pixels,
@@ -279,6 +301,69 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       }
     }
     return rgba;
+  }
+
+  Future<void> _estimateDepth(Uint8List rgba, int width, int height) async {
+    final estimator = _depthEstimator;
+    if (estimator == null || _tracks.isEmpty) return;
+    _depthProcessing = true;
+    try {
+      final depth = await estimator.predict(rgba, width, height);
+      if (!mounted) return;
+      final estimates = <int, double>{};
+      for (final track in _tracks.where((item) => item.missedFrames == 0)) {
+        final distance = _medianTrackDepth(depth, track.box, width, height);
+        if (distance != null) estimates[track.id] = distance;
+      }
+      setState(() => _depthMetersById = estimates);
+    } catch (error) {
+      if (mounted && _depthModelError == null) {
+        _depthEstimator = null;
+        unawaited(estimator.close());
+        setState(() => _depthModelError = error.toString());
+      }
+    } finally {
+      _depthProcessing = false;
+    }
+  }
+
+  double? _medianTrackDepth(
+    Float32List depth,
+    Rect box,
+    int frameWidth,
+    int frameHeight,
+  ) {
+    final side = math.min(frameWidth, frameHeight).toDouble();
+    final cropLeft = (frameWidth - side) / 2;
+    final cropTop = (frameHeight - side) / 2;
+    final left = math.max(box.left + box.width * 0.2, cropLeft);
+    final right = math.min(box.right - box.width * 0.2, cropLeft + side);
+    final top = math.max(box.top + box.height * 0.2, cropTop);
+    final bottom = math.min(box.bottom - box.height * 0.2, cropTop + side);
+    if (right <= left || bottom <= top) return null;
+
+    final samples = <double>[];
+    for (var row = 0; row < 8; row++) {
+      final y =
+          (top + (bottom - top) * (row + 0.5) / 8 - cropTop) /
+          side *
+          metricDepthSide;
+      final yi = y.round().clamp(0, metricDepthSide - 1);
+      for (var column = 0; column < 8; column++) {
+        final x =
+            (left + (right - left) * (column + 0.5) / 8 - cropLeft) /
+            side *
+            metricDepthSide;
+        final xi = x.round().clamp(0, metricDepthSide - 1);
+        final value = depth[yi * metricDepthSide + xi];
+        if (value.isFinite && value >= 0.2 && value <= 80) {
+          samples.add(value);
+        }
+      }
+    }
+    if (samples.isEmpty) return null;
+    samples.sort();
+    return samples[samples.length ~/ 2];
   }
 
   void _onResult(ObjectDetectorResult result) {
@@ -406,12 +491,15 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
 
   _ObjectMeasurement _measure(_ObjectTrack track) {
     final box = _displayRect(track.box);
-    final typical = _dimensionsFor(track.label);
-    final focal = _displayWidth * (_focalFraction ?? 0.9);
-    if (box.height <= 0 || focal <= 0) {
+    final distance = _depthMetersById[track.id];
+    if (box.height <= 0 || distance == null) {
       return const _ObjectMeasurement(null, null, null);
     }
-    final distance = (focal * typical.height / box.height).clamp(0.1, 80.0);
+    if (_focalFraction == null) {
+      return _ObjectMeasurement(distance, null, null);
+    }
+    final focal = _displayWidth * _focalFraction!;
+    if (focal <= 0) return _ObjectMeasurement(distance, null, null);
     final width = (box.width * distance / focal).clamp(0.01, 30.0);
     final height = (box.height * distance / focal).clamp(0.01, 30.0);
     return _ObjectMeasurement(distance, width, height);
@@ -542,6 +630,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     unawaited(_resultSubscription?.cancel());
     unawaited(_stopCamera());
     unawaited(_detector?.dispose());
+    unawaited(_depthEstimator?.close());
     if (!kIsWeb) {
       unawaited(
         SystemChrome.setPreferredOrientations(DeviceOrientation.values),
@@ -719,7 +808,8 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
               rotation: _rotationDegrees,
               frameWidth: _frameWidth,
               frameHeight: _frameHeight,
-              focalFraction: _focalFraction ?? 0.9,
+              focalFraction: _focalFraction,
+              depthMetersById: _depthMetersById,
               onTap: _selectTrackAt,
             ),
           Positioned(
@@ -734,7 +824,35 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
           Positioned(
             right: 9,
             top: 9,
-            child: _cameraBadge(Icons.wifi_off, 'OFFLINE', Colors.white),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                _cameraBadge(Icons.wifi_off, 'OFFLINE', Colors.white),
+                const SizedBox(height: 5),
+                _cameraBadge(
+                  Icons.straighten,
+                  _depthModelError != null
+                      ? 'DEPTH UNAVAILABLE'
+                      : _depthEstimator == null
+                      ? 'DEPTH LOADING'
+                      : 'METRIC DEPTH  •  OUTDOOR',
+                  _depthModelError != null
+                      ? _red
+                      : _depthEstimator == null
+                      ? Colors.amber
+                      : _lime,
+                ),
+                if (_focalFraction == null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: _cameraBadge(
+                      Icons.tune,
+                      'CALIBRATE FOR SIZE',
+                      _cyan,
+                    ),
+                  ),
+              ],
+            ),
           ),
           if (_starting)
             const Center(
@@ -1040,6 +1158,7 @@ class _DetectionOverlay extends StatelessWidget {
     required this.frameWidth,
     required this.frameHeight,
     required this.focalFraction,
+    required this.depthMetersById,
     required this.onTap,
   });
 
@@ -1048,7 +1167,8 @@ class _DetectionOverlay extends StatelessWidget {
   final int rotation;
   final int frameWidth;
   final int frameHeight;
-  final double focalFraction;
+  final double? focalFraction;
+  final Map<int, double> depthMetersById;
   final void Function(Offset position, Size size) onTap;
 
   @override
@@ -1067,6 +1187,7 @@ class _DetectionOverlay extends StatelessWidget {
             frameWidth: frameWidth,
             frameHeight: frameHeight,
             focalFraction: focalFraction,
+            depthMetersById: depthMetersById,
           ),
         ),
       );
@@ -1082,6 +1203,7 @@ class _DetectionPainter extends CustomPainter {
     required this.frameWidth,
     required this.frameHeight,
     required this.focalFraction,
+    required this.depthMetersById,
   });
 
   final List<_ObjectTrack> tracks;
@@ -1089,7 +1211,8 @@ class _DetectionPainter extends CustomPainter {
   final int rotation;
   final int frameWidth;
   final int frameHeight;
-  final double focalFraction;
+  final double? focalFraction;
+  final Map<int, double> depthMetersById;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1110,7 +1233,7 @@ class _DetectionPainter extends CustomPainter {
         ..color = _red
         ..strokeWidth = 2.2,
     );
-    final focal = sourceWidth * focalFraction;
+    final focal = focalFraction == null ? null : sourceWidth * focalFraction!;
 
     for (final track in tracks) {
       final box = _rotate(track.box);
@@ -1129,14 +1252,12 @@ class _DetectionPainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = selected ? 2.8 : 2,
       );
-      final dimensions =
-          _dimensions[track.label] ?? const _ObjectDimensions(0.45, 0.35);
-      final distance = box.height > 0
-          ? (focal * dimensions.height / box.height).clamp(0.1, 80.0)
-          : null;
+      final distance = depthMetersById[track.id];
       final label = distance == null
           ? 'ID:${track.id} ${track.label.toUpperCase()}'
-          : 'ID:${track.id} ${track.label.toUpperCase()}  EST ${distance.toStringAsFixed(1)}m  ${((box.width * dimensions.height / box.height).clamp(0.01, 30.0)).toStringAsFixed(1)}x${dimensions.height.toStringAsFixed(1)}m';
+          : focal == null
+          ? 'ID:${track.id} ${track.label.toUpperCase()}  ${distance.toStringAsFixed(1)}m'
+          : 'ID:${track.id} ${track.label.toUpperCase()}  ${distance.toStringAsFixed(1)}m  ${(box.width * distance / focal).clamp(0.01, 30.0).toStringAsFixed(1)}x${(box.height * distance / focal).clamp(0.01, 30.0).toStringAsFixed(1)}m';
       _drawLabel(canvas, rect, label, color, size);
     }
   }
