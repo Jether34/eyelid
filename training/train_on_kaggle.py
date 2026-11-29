@@ -1,23 +1,26 @@
 """Fine-tune an offline MediaPipe-compatible detector in a Kaggle notebook.
 
-Run this from a Kaggle Notebook with internet enabled and a GPU accelerator.
-The notebook downloads the public Kaggle PASCAL VOC 2012 dataset itself.
+Run this in a Kaggle Notebook with the public PASCAL VOC 2012 dataset attached.
+The notebook creates a compatible Python 3.9 environment and can also download the dataset when run outside Kaggle.
 """
 
 from __future__ import annotations
 
+import os
 import random
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+os.environ["MPLBACKEND"] = "Agg"
+
 import kagglehub
 from tflite_model_maker import model_spec, object_detector
 
 
 SEED = 23
-EPOCHS = 30
+EPOCHS = 5
 DATASET = "gopalbhattrai/pascal-voc-2012-dataset"
 random.seed(SEED)
 
@@ -30,6 +33,14 @@ def locate_voc(root: Path) -> tuple[Path, Path]:
     raise FileNotFoundError(f"Could not find VOC JPEGImages/Annotations below {root}")
 
 
+def normalize_voc_annotation(root: ET.Element) -> None:
+    """Fill standard optional VOC fields missing from some Kaggle exports."""
+    for obj in root.findall("object"):
+        for tag, default in (("pose", "Unspecified"), ("truncated", "0"), ("difficult", "0")):
+            if obj.find(tag) is None:
+                ET.SubElement(obj, tag).text = default
+
+
 def class_names(annotation_dir: Path) -> list[str]:
     names = set()
     for xml_path in annotation_dir.glob("*.xml"):
@@ -40,8 +51,13 @@ def class_names(annotation_dir: Path) -> list[str]:
 
 
 def main() -> None:
-    dataset_root = Path(kagglehub.dataset_download(DATASET))
-    image_dir, annotation_dir = locate_voc(dataset_root)
+    input_root = Path("/kaggle/input")
+    try:
+        image_dir, annotation_dir = locate_voc(input_root)
+        print(f"Using attached Kaggle dataset: {input_root}")
+    except FileNotFoundError:
+        dataset_root = Path(kagglehub.dataset_download(DATASET))
+        image_dir, annotation_dir = locate_voc(dataset_root)
     labels = class_names(annotation_dir)
     if not labels:
         raise RuntimeError("The Kaggle dataset contains no labeled VOC objects.")
@@ -61,7 +77,9 @@ def main() -> None:
             images_out.mkdir(parents=True)
             annotations_out.mkdir(parents=True)
             for xml_path in files:
-                root = ET.parse(xml_path).getroot()
+                tree = ET.parse(xml_path)
+                root = tree.getroot()
+                normalize_voc_annotation(root)
                 filename_node = root.find("filename")
                 image_name = filename_node.text if filename_node is not None else None
                 candidates = [image_dir / image_name] if image_name else []
@@ -69,7 +87,7 @@ def main() -> None:
                 image_path = next((p for p in candidates if p.exists()), None)
                 if image_path is None:
                     continue
-                shutil.copy2(xml_path, annotations_out / xml_path.name)
+                tree.write(annotations_out / xml_path.name, encoding="utf-8", xml_declaration=False)
                 shutil.copy2(image_path, images_out / image_path.name)
             staged[part] = (images_out, annotations_out)
 

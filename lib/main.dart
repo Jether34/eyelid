@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
@@ -17,10 +17,18 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (!kIsWeb) {
     await SystemChrome.setPreferredOrientations(const [
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.portraitDown,
     ]);
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setSystemUIOverlayStyle(
+      const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+        systemNavigationBarColor: Color(0xFF080A0C),
+        systemNavigationBarIconBrightness: Brightness.light,
+      ),
+    );
   }
   runApp(const FieldMeasureApp());
 }
@@ -129,6 +137,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       );
       _camera = controller;
       await controller.initialize();
+      await controller.lockCaptureOrientation(DeviceOrientation.landscapeLeft);
       if (!mounted) return;
       await controller.startImageStream(_onCameraFrame);
       _frameClock ??= Stopwatch()..start();
@@ -176,7 +185,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   }
 
   int _streamRotation(CameraController controller) {
-    final deviceDegrees = switch (controller.value.deviceOrientation) {
+    final orientation =
+        controller.value.lockedCaptureOrientation ??
+        controller.value.deviceOrientation;
+    final deviceDegrees = switch (orientation) {
       DeviceOrientation.portraitUp => 0,
       DeviceOrientation.landscapeLeft => 90,
       DeviceOrientation.portraitDown => 180,
@@ -504,6 +516,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       );
       _camera = controller;
       await controller.initialize();
+      await controller.lockCaptureOrientation(DeviceOrientation.landscapeLeft);
       await controller.startImageStream(_onCameraFrame);
       if (mounted) setState(() => _starting = false);
     } catch (error) {
@@ -541,20 +554,164 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   @override
   Widget build(BuildContext context) {
     final controller = _camera;
-    final activeTracks = _tracks
-        .where((track) => track.missedFrames == 0)
-        .toList();
+    final activeTracks =
+        _tracks.where((track) => track.missedFrames == 0).toList()
+          ..sort((a, b) => a.id.compareTo(b.id));
     final people = activeTracks
         .where((track) => track.label == 'person')
         .length;
+    final aspectRatio = controller?.value.isInitialized == true
+        ? math.max(1.2, controller!.value.aspectRatio)
+        : 4 / 3;
+
     return Scaffold(
-      body: Stack(
+      backgroundColor: const Color(0xFF080A0C),
+      body: SafeArea(
+        child: Stack(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+              child: Column(
+                children: [
+                  _buildHeader(),
+                  const SizedBox(height: 12),
+                  AspectRatio(
+                    aspectRatio: aspectRatio,
+                    child: _buildCameraPanel(controller, activeTracks),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _metricTile(
+                          'OBJECTS',
+                          '${activeTracks.length}',
+                          _lime,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: _metricTile('PEOPLE', '$people', _cyan)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: _metricTile(
+                          'CROSSINGS',
+                          '$_entered / $_exited',
+                          Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'LIVE OBJECTS',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.8,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        'OFFLINE  /  ESTIMATES',
+                        style: TextStyle(
+                          color: _focalFraction == null
+                              ? Colors.amberAccent
+                              : _cyan,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Expanded(child: _buildObjectList(activeTracks)),
+                  const SizedBox(height: 8),
+                  _buildActions(),
+                ],
+              ),
+            ),
+            if (_error != null && !_starting)
+              Positioned.fill(
+                child: ColoredBox(
+                  color: const Color(0xCC080A0C),
+                  child: _buildError(),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader() => Row(
+    children: [
+      Container(
+        width: 40,
+        height: 40,
+        decoration: BoxDecoration(
+          color: const Color(0xFF17291B),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Icon(Icons.center_focus_strong, color: _lime, size: 23),
+      ),
+      const SizedBox(width: 10),
+      const Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'FIELD MEASURE',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 0.7,
+              ),
+            ),
+            SizedBox(height: 2),
+            Text(
+              'LIVE CAMERA  ?  ON-DEVICE DETECTION',
+              style: TextStyle(
+                color: Colors.white60,
+                fontSize: 9,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ],
+        ),
+      ),
+      Text(
+        _dateTimeString(_now).substring(11),
+        style: const TextStyle(
+          color: _lime,
+          fontSize: 12,
+          fontFeatures: [FontFeature.tabularFigures()],
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    ],
+  );
+
+  Widget _buildCameraPanel(
+    CameraController? controller,
+    List<_ObjectTrack> activeTracks,
+  ) => ClipRRect(
+    borderRadius: BorderRadius.circular(14),
+    child: ColoredBox(
+      color: const Color(0xFF171A1D),
+      child: Stack(
         fit: StackFit.expand,
         children: [
           if (controller?.value.isInitialized == true)
-            _buildPreview(controller!)
+            CameraPreview(controller!)
           else
-            const ColoredBox(color: Color(0xFF111315)),
+            const Center(
+              child: Icon(Icons.videocam, color: Colors.white24, size: 40),
+            ),
           if (controller?.value.isInitialized == true)
             _DetectionOverlay(
               tracks: activeTracks,
@@ -565,229 +722,259 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
               focalFraction: _focalFraction ?? 0.9,
               onTap: _selectTrackAt,
             ),
-          _buildHud(activeTracks.length, people),
+          Positioned(
+            left: 9,
+            top: 9,
+            child: _cameraBadge(
+              Icons.circle,
+              _paused ? 'PAUSED' : 'LIVE  ?  COLOR',
+              _paused ? Colors.amber : _lime,
+            ),
+          ),
+          Positioned(
+            right: 9,
+            top: 9,
+            child: _cameraBadge(Icons.wifi_off, 'OFFLINE', Colors.white),
+          ),
           if (_starting)
             const Center(
-              child: CircularProgressIndicator(color: _lime, strokeWidth: 2.5),
+              child: CircularProgressIndicator(color: _lime, strokeWidth: 2.4),
             ),
-          if (_error != null && !_starting) _buildError(),
         ],
-      ),
-    );
-  }
-
-  Widget _buildPreview(CameraController controller) => ClipRect(
-    child: ColorFiltered(
-      colorFilter: const ColorFilter.matrix(<double>[
-        0.2126,
-        0.7152,
-        0.0722,
-        0,
-        0,
-        0.2126,
-        0.7152,
-        0.0722,
-        0,
-        0,
-        0.2126,
-        0.7152,
-        0.0722,
-        0,
-        0,
-        0,
-        0,
-        0,
-        1,
-        0,
-      ]),
-      child: FittedBox(
-        fit: BoxFit.cover,
-        child: SizedBox(
-          width: controller.value.aspectRatio * 1000,
-          height: 1000,
-          child: CameraPreview(controller),
-        ),
       ),
     ),
   );
 
-  Widget _buildHud(int objectCount, int peopleCount) {
-    final selected = _selectedTrack;
-    final measurement = selected == null ? null : _measure(selected);
-    return Stack(
+  Widget _cameraBadge(IconData icon, String label, Color color) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+    decoration: BoxDecoration(
+      color: _hud,
+      borderRadius: BorderRadius.circular(6),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Positioned(
-          left: 12,
-          top: 12,
-          child: Container(
-            width: 244,
-            padding: const EdgeInsets.fromLTRB(11, 8, 12, 9),
-            decoration: BoxDecoration(
-              color: _hud,
-              border: Border.all(color: Colors.white24, width: 0.7),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _hudLine('OBJECTS NOW: $objectCount', _lime, 14),
-                const SizedBox(height: 2),
-                _hudLine('PEOPLE NOW: $peopleCount', _cyan, 13),
-                _hudLine(
-                  'ENTERED: $_entered   EXITED: $_exited',
-                  Colors.white,
-                  11,
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  _dateTimeString(_now),
-                  style: const TextStyle(color: Colors.white, fontSize: 10),
-                ),
-                const SizedBox(height: 3),
-                _hudLine(
-                  'STATUS: ${_paused ? 'PAUSED' : 'LIVE · OFFLINE'}',
-                  _paused ? Colors.amber : _lime,
-                  11,
-                ),
-                _hudLine(
-                  _focalFraction == null
-                      ? 'RANGE: ESTIMATED · CALIBRATE'
-                      : 'RANGE: CALIBRATED',
-                  _focalFraction == null ? Colors.amberAccent : _cyan,
-                  10,
-                ),
-              ],
-            ),
-          ),
-        ),
-        Positioned(
-          right: 12,
-          top: 12,
-          child: Row(
-            children: [
-              _iconButton(
-                icon: _paused ? Icons.play_arrow : Icons.pause,
-                hint: _paused ? 'Resume live scan' : 'Pause live scan',
-                onPressed: () => setState(() => _paused = !_paused),
-              ),
-              const SizedBox(width: 7),
-              _iconButton(
-                icon: Icons.tune,
-                hint: 'Calibrate measurements',
-                onPressed: _calibrate,
-              ),
-              const SizedBox(width: 7),
-              _iconButton(
-                icon: Icons.flip_camera_android,
-                hint: 'Switch camera',
-                onPressed: _switchCamera,
-              ),
-            ],
-          ),
-        ),
-        Positioned(
-          left: 12,
-          right: 12,
-          bottom: 10,
-          child: Row(
-            children: [
-              Expanded(
-                child: Container(
-                  height: 51,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  color: _hud,
-                  child: selected == null
-                      ? const Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Tap a box to inspect it · tap CALIBRATE to improve range estimates',
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 11,
-                            ),
-                          ),
-                        )
-                      : Row(
-                          children: [
-                            Text(
-                              'ID:${selected.id.toString().padLeft(2, '0')}  ${selected.label.toUpperCase()}',
-                              style: const TextStyle(
-                                color: _lime,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            Text(
-                              '${_formatDistance(measurement?.distance)}  ·  ${_formatDimension(measurement?.width)} × ${_formatDimension(measurement?.height)}',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            const SizedBox(width: 9),
-                            Text(
-                              '${(selected.confidence * 100).round()}%',
-                              style: const TextStyle(
-                                color: Colors.white70,
-                                fontSize: 11,
-                              ),
-                            ),
-                          ],
-                        ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.tonalIcon(
-                onPressed: _calibrate,
-                icon: const Icon(Icons.straighten, size: 17),
-                label: Text(
-                  _focalFraction == null ? 'CALIBRATE' : 'RECALIBRATE',
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF17291B),
-                  foregroundColor: _lime,
-                  shape: const RoundedRectangleBorder(
-                    borderRadius: BorderRadius.zero,
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                ),
-              ),
-            ],
+        Icon(icon, size: 9, color: color),
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: TextStyle(
+            color: color,
+            fontSize: 9,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.35,
           ),
         ),
       ],
-    );
-  }
-
-  Widget _hudLine(String text, Color color, double size) => Text(
-    text,
-    maxLines: 1,
-    overflow: TextOverflow.ellipsis,
-    style: TextStyle(
-      color: color,
-      fontSize: size,
-      fontWeight: FontWeight.w700,
-      height: 1.25,
     ),
   );
 
-  Widget _iconButton({
-    required IconData icon,
-    required String hint,
-    required VoidCallback onPressed,
-  }) => Material(
-    color: _hud,
-    child: IconButton(
-      tooltip: hint,
-      visualDensity: VisualDensity.compact,
-      onPressed: onPressed,
-      icon: Icon(icon, color: Colors.white, size: 20),
+  Widget _metricTile(String label, String value, Color color) => Container(
+    height: 54,
+    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+    decoration: BoxDecoration(
+      color: const Color(0xFF14171A),
+      borderRadius: BorderRadius.circular(10),
+      border: Border.all(color: Colors.white10),
     ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: Colors.white54,
+            fontSize: 8,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.6,
+          ),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: color,
+            fontSize: 15,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _buildObjectList(List<_ObjectTrack> activeTracks) {
+    if (activeTracks.isEmpty) {
+      return Center(
+        child: Text(
+          _starting
+              ? 'Starting camera and offline model?'
+              : 'Point the camera at an object',
+          style: const TextStyle(color: Colors.white54, fontSize: 12),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.only(top: 3, bottom: 4),
+      itemCount: activeTracks.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 6),
+      itemBuilder: (context, index) {
+        final track = activeTracks[index];
+        final selected = track.id == _selectedTrackId;
+        final measurement = _measure(track);
+        return Material(
+          color: selected ? const Color(0xFF18251A) : const Color(0xFF14171A),
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => setState(() => _selectedTrackId = track.id),
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 66),
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: selected
+                      ? _lime.withValues(alpha: 0.65)
+                      : Colors.white10,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 35,
+                    height: 35,
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? _lime.withValues(alpha: 0.12)
+                          : Colors.white.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Center(
+                      child: Text(
+                        track.id.toString().padLeft(2, '0'),
+                        style: TextStyle(
+                          color: selected ? _lime : Colors.white70,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          track.label.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: selected ? _lime : Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          '${(track.confidence * 100).round()}% confidence  ?  ESTIMATED',
+                          style: const TextStyle(
+                            color: Colors.white54,
+                            fontSize: 9,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        '${_formatDistance(measurement.distance)} est.',
+                        style: const TextStyle(
+                          color: _cyan,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '${_formatDimension(measurement.width)} x ${_formatDimension(measurement.height)}',
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 9,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildActions() => Row(
+    children: [
+      Expanded(
+        child: FilledButton.icon(
+          onPressed: _calibrate,
+          icon: const Icon(Icons.straighten, size: 17),
+          label: Text(_focalFraction == null ? 'CALIBRATE' : 'RECALIBRATE'),
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF24442A),
+            foregroundColor: _lime,
+            minimumSize: const Size.fromHeight(46),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      Expanded(
+        child: OutlinedButton.icon(
+          onPressed: () => setState(() => _paused = !_paused),
+          icon: Icon(_paused ? Icons.play_arrow : Icons.pause, size: 17),
+          label: Text(_paused ? 'RESUME' : 'PAUSE'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: Colors.white,
+            minimumSize: const Size.fromHeight(46),
+            side: const BorderSide(color: Colors.white24),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      SizedBox(
+        width: 48,
+        height: 46,
+        child: IconButton.filledTonal(
+          tooltip: 'Switch camera',
+          onPressed: _switchCamera,
+          icon: const Icon(Icons.flip_camera_android, size: 19),
+          style: IconButton.styleFrom(
+            backgroundColor: const Color(0xFF1D2226),
+            foregroundColor: Colors.white,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          ),
+        ),
+      ),
+    ],
   );
 
   Widget _buildError() => Center(
@@ -795,7 +982,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       constraints: const BoxConstraints(maxWidth: 430),
       padding: const EdgeInsets.all(20),
       margin: const EdgeInsets.all(24),
-      color: _hud,
+      decoration: BoxDecoration(
+        color: _hud,
+        borderRadius: BorderRadius.circular(16),
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -836,10 +1026,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   }
 
   String _formatDistance(double? distance) =>
-      distance == null ? '—' : '${distance.toStringAsFixed(1)} m';
+      distance == null ? 'â€”' : '${distance.toStringAsFixed(1)} m';
 
   String _formatDimension(double? dimension) =>
-      dimension == null ? '—' : '${dimension.toStringAsFixed(2)} m';
+      dimension == null ? 'â€”' : '${dimension.toStringAsFixed(2)} m';
 }
 
 class _DetectionOverlay extends StatelessWidget {
