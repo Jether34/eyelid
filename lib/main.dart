@@ -853,7 +853,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
         .where((track) => track.label == 'person')
         .length;
     final aspectRatio = controller?.value.isInitialized == true
-        ? math.max(1.2, controller!.value.aspectRatio)
+        ? math.max(
+            controller!.value.aspectRatio,
+            1 / controller.value.aspectRatio,
+          )
         : 4 / 3;
 
     return Scaffold(
