@@ -1,44 +1,34 @@
-# Field Measure
+# Field Measure Live
 
-A Flutter app that identifies common objects in a selected photo with an on-device MediaPipe detector. The model and runtime ship in the app, so inference works offline after installation. The bundled COCO EfficientDet-Lite0 model recognizes common categories; use the Kaggle workflow below to fine-tune an object detector for another dataset.
+Flutter Android app for offline live object detection with camera overlays inspired by the supplied CCTV image. It identifies multiple common COCO objects, assigns short-lived tracking IDs, draws green boxes and a red crossing line, and shows per-object estimated distance and dimensions. The app performs detection on the phone; it does not upload camera frames.
 
-## Run the app
+## Install
 
-Requires Flutter 3.44 or newer. Android requires API 28 or newer. Windows and web targets are also configured.
+Download `FieldMeasure-Android-ARM64.apk` from the [GitHub Releases page](https://github.com/Jether34/eyelid/releases). Install on an ARM64 Android phone running Android 9 or later and allow camera access. Android may ask you to allow installation from your browser or file manager.
+
+## Live scan
+
+The app opens the rear camera in landscape mode. The bundled MediaPipe EfficientDet-Lite0 model recognizes common COCO categories offline. Tap a box to view its estimate, use **CALIBRATE** to enter a known object height and camera distance, and use the top controls to pause or switch cameras. Calibration is saved on the device.
+
+Distances use the pinhole-camera relationship and an approximate typical height for each detected class. Calibration estimates camera focal scale; it does not establish the actual size of every unknown object. Therefore the on-screen distance and width/height values are estimates and can be substantially wrong when an object's size differs from its class average, is partly hidden, or is tilted relative to the camera. A supported depth sensor or a known-size reference in the scene is needed for dependable metric depth. Object weight cannot be determined from camera pixels and is not estimated.
+
+## Build from source
+
+Requires Flutter 3.44+, Android SDK, and Android API 28+ target device.
 
 ```powershell
 flutter pub get
-flutter run -d windows
+flutter build apk --release --target-platform android-arm64
 ```
 
-For Android, connect a device running Android 9 or newer, then run `flutter run`. The app uses the system image picker; it does not upload photos.
+APK output: `build/app/outputs/flutter-apk/app-release.apk`. For local installation with a connected device, use `flutter install`.
 
-### Install on an Android phone
+## Kaggle training workflow
 
-The ready-to-install ARM64 APK is `FieldMeasure-Android-ARM64.apk` in the project folder. Transfer it to an Android 9+ ARM64 phone, open it, and approve Android's “install unknown apps” prompt if shown. The APK is signed for sideload installation. Its bundled model works without a network connection after installation.
+`training/train_on_kaggle.ipynb` and `training/train_on_kaggle.py` provide a Kaggle-hosted fine-tuning workflow using the Kaggle PASCAL VOC 2012 dataset (`gopalbhattrai/pascal-voc-2012-dataset`) and TensorFlow Lite Model Maker. Run it in a Kaggle notebook with internet enabled and an appropriate GPU/runtime, review the dataset's license and Kaggle terms, then export the task-model `.tflite` artifact. This workflow fine-tunes the detector; it does not train a universal model for physical distance or mass.
 
-For the web build, the MediaPipe WebAssembly runtime is stored under `web/mediapipe/`, so detection does not need a CDN connection:
-
-```powershell
-flutter run -d chrome
-```
-
-The model asset lives under `assets/mediapipe/`. It was downloaded and SHA-256 verified by `dart run mediapipe_core:bundle_models`; the package pins the upstream artifact. If the declared model changes, rerun that command.
-
-## Measurement limits
-
-An image detector reports labels, confidence and pixel bounding boxes. A single uncalibrated 2D photo cannot reveal physical size or distance. To get estimates, choose an object with a known width and known distance, enter both values, and calibrate. Then keep the same camera, zoom and image resolution. For each later estimate, enter either the target's known width (to estimate distance) or its known distance (to estimate width). The pinhole-camera estimate is approximate and assumes the object's measured face is oriented toward the camera.
-
-Weight cannot be inferred reliably from pixels. It needs a scale reading or a purpose-built model trained on examples paired with measured mass; this app does not display a guessed weight.
-
-## Kaggle fine-tuning
-
-`training/train_on_kaggle.ipynb` downloads the PASCAL VOC 2012 detection dataset from Kaggle using KaggleHub, splits its VOC annotations, fine-tunes EfficientDet-Lite0 with TensorFlow Lite Model Maker, evaluates on a validation split, and exports a TFLite Object Detector model with task metadata. Open the notebook in Kaggle, enable internet and a GPU, and use a Python 3.10 Kaggle environment (Model Maker pins an older TensorFlow stack). The dataset is publicly available as [`gopalbhattrai/pascal-voc-2012-dataset`](https://www.kaggle.com/datasets/gopalbhattrai/pascal-voc-2012-dataset); follow its license and Kaggle's terms.
-
-Download `object_detector.tflite` from the Kaggle notebook's Output panel. In the app, tap **Load trained model**, choose that file, then scan a photo. The selected model is kept in memory for the current app session; the bundled COCO detector remains the default after restart.
-
-The Kaggle API Python package is installed on this PC, but this workspace did not contain a Kaggle credential file at `%USERPROFILE%\.kaggle\kaggle.json`, nor a `KAGGLE_*` environment variable. I therefore did not authenticate, download Kaggle data to this PC, or run training here. Kaggle notebooks authenticate through the user's Kaggle account.
+The local Kaggle credentials were unavailable in this workspace, so no Kaggle dataset download or training run was performed here. The shipped detector remains the upstream COCO pretrained baseline. Kaggle training output must be integrated and evaluated separately before claiming it as the bundled model.
 
 ## Model provenance
 
-The default object detector is Google MediaPipe EfficientDet-Lite0, pretrained on COCO 2017 and distributed under Apache-2.0. It is a baseline model, not a model trained during this project. The Kaggle notebook is the reproducible training path for creating an app-loadable dataset-specific detector.
+The bundled detector is Google MediaPipe EfficientDet-Lite0, pretrained on COCO 2017 and distributed under Apache-2.0. It recognizes a fixed set of common object classes; it cannot identify literally every possible object. Model files are bundled with the app for offline inference.
