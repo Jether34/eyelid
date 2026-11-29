@@ -1,6 +1,6 @@
 # Field Measure Live
 
-Flutter Android app for offline live object detection, with multi-object IDs and a CCTV-inspired overlay inside a portrait interface. The camera preview stays in landscape and in color. Camera frames are processed on the phone and are not uploaded.
+Flutter Android app for offline live object detection, with multi-object IDs and a CCTV-inspired overlay inside a portrait interface. The camera preview stays in landscape and in color, and the detector/depth overlays use the same landscape-oriented frame as the preview. Camera frames are processed on the phone and are not uploaded.
 
 ## Install
 

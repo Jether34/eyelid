@@ -38,9 +38,14 @@ class MetricDepthEstimator {
     return MetricDepthEstimator._(interpreter, worker);
   }
 
-  /// Runs one square RGB frame and returns a 518×518 map of metres.
-  Future<Float32List> predict(Uint8List rgba, int width, int height) async {
-    final input = await _prepareInput(rgba, width, height);
+  /// Returns a 518-by-518 map of metres in display orientation.
+  Future<Float32List> predict(
+    Uint8List rgba,
+    int width,
+    int height, {
+    int rotationDegrees = 0,
+  }) async {
+    final input = await _prepareInput(rgba, width, height, rotationDegrees);
     final outputBytes = Uint8List(metricDepthSide * metricDepthSide * 4);
     await _worker.run(input, outputBytes.buffer);
     final output = Float32List(metricDepthSide * metricDepthSide);
@@ -51,8 +56,15 @@ class MetricDepthEstimator {
     return output;
   }
 
-  Future<Uint8List> _prepareInput(Uint8List rgba, int width, int height) {
-    return Isolate.run(() => _prepareMetricDepthInput(rgba, width, height));
+  Future<Uint8List> _prepareInput(
+    Uint8List rgba,
+    int width,
+    int height,
+    int rotationDegrees,
+  ) {
+    return Isolate.run(
+      () => _prepareMetricDepthInput(rgba, width, height, rotationDegrees),
+    );
   }
 
   Future<void> close() async {
@@ -63,10 +75,12 @@ class MetricDepthEstimator {
   }
 }
 
-Uint8List _prepareMetricDepthInput(Uint8List rgba, int width, int height) {
-  final side = width < height ? width : height;
-  final left = (width - side) ~/ 2;
-  final top = (height - side) ~/ 2;
+Uint8List _prepareMetricDepthInput(
+  Uint8List rgba,
+  int width,
+  int height,
+  int rotationDegrees,
+) {
   final source = img.Image.fromBytes(
     width: width,
     height: height,
@@ -74,7 +88,19 @@ Uint8List _prepareMetricDepthInput(Uint8List rgba, int width, int height) {
     numChannels: 4,
     order: img.ChannelOrder.rgba,
   );
-  final crop = img.copyCrop(source, x: left, y: top, width: side, height: side);
+  final oriented = rotationDegrees % 360 == 0
+      ? source
+      : img.copyRotate(source, angle: rotationDegrees);
+  final side = oriented.width < oriented.height
+      ? oriented.width
+      : oriented.height;
+  final crop = img.copyCrop(
+    oriented,
+    x: (oriented.width - side) ~/ 2,
+    y: (oriented.height - side) ~/ 2,
+    width: side,
+    height: side,
+  );
   final resized = img.copyResize(
     crop,
     width: metricDepthSide,

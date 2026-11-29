@@ -242,7 +242,9 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
           !_depthProcessing &&
           elapsed - _lastDepthSubmittedMs >= 700) {
         _lastDepthSubmittedMs = elapsed;
-        unawaited(_estimateDepth(pixels, image.width, image.height));
+        unawaited(
+          _estimateDepth(pixels, image.width, image.height, _rotationDegrees),
+        );
       }
       _detector!.detectAsync(
         VisionImage.fromPixels(
@@ -303,16 +305,37 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     return rgba;
   }
 
-  Future<void> _estimateDepth(Uint8List rgba, int width, int height) async {
+  Future<void> _estimateDepth(
+    Uint8List rgba,
+    int width,
+    int height,
+    int rotationDegrees,
+  ) async {
     final estimator = _depthEstimator;
     if (estimator == null || _tracks.isEmpty) return;
     _depthProcessing = true;
     try {
-      final depth = await estimator.predict(rgba, width, height);
+      final depth = await estimator.predict(
+        rgba,
+        width,
+        height,
+        rotationDegrees: rotationDegrees,
+      );
       if (!mounted) return;
       final estimates = <int, double>{};
+      final depthWidth = rotationDegrees == 90 || rotationDegrees == 270
+          ? height
+          : width;
+      final depthHeight = rotationDegrees == 90 || rotationDegrees == 270
+          ? width
+          : height;
       for (final track in _tracks.where((item) => item.missedFrames == 0)) {
-        final distance = _medianTrackDepth(depth, track.box, width, height);
+        final distance = _medianTrackDepth(
+          depth,
+          track.box,
+          depthWidth,
+          depthHeight,
+        );
         if (distance != null) estimates[track.id] = distance;
       }
       setState(() => _depthMetersById = estimates);
@@ -443,31 +466,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       : _frameHeight.toDouble();
 
   Rect _displayRect(Rect rect) {
-    switch (_rotationDegrees) {
-      case 90:
-        return Rect.fromLTWH(
-          _frameHeight - rect.bottom,
-          rect.left,
-          rect.height,
-          rect.width,
-        );
-      case 180:
-        return Rect.fromLTWH(
-          _frameWidth - rect.right,
-          _frameHeight - rect.bottom,
-          rect.width,
-          rect.height,
-        );
-      case 270:
-        return Rect.fromLTWH(
-          rect.top,
-          _frameWidth - rect.right,
-          rect.height,
-          rect.width,
-        );
-      default:
-        return rect;
-    }
+    // MediaPipe applies rotationDegrees before inference and returns boxes in
+    // the rotated display orientation, so rotating its boxes again misaligns
+    // the overlay with CameraPreview.
+    return rect;
   }
 
   double _intersectionOverUnion(Rect a, Rect b) {
@@ -763,7 +765,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
             ),
             SizedBox(height: 2),
             Text(
-              'LIVE CAMERA  ?  ON-DEVICE DETECTION',
+              'LIVE CAMERA  /  ON-DEVICE DETECTION',
               style: TextStyle(
                 color: Colors.white60,
                 fontSize: 9,
@@ -805,9 +807,9 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
             _DetectionOverlay(
               tracks: activeTracks,
               selectedId: _selectedTrackId,
-              rotation: _rotationDegrees,
-              frameWidth: _frameWidth,
-              frameHeight: _frameHeight,
+              rotation: 0,
+              frameWidth: _displayWidth.round(),
+              frameHeight: _displayHeight.round(),
               focalFraction: _focalFraction,
               depthMetersById: _depthMetersById,
               onTap: _selectTrackAt,
@@ -817,7 +819,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
             top: 9,
             child: _cameraBadge(
               Icons.circle,
-              _paused ? 'PAUSED' : 'LIVE  ?  COLOR',
+              _paused ? 'PAUSED' : 'LIVE  /  COLOR',
               _paused ? Colors.amber : _lime,
             ),
           ),
@@ -835,7 +837,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
                       ? 'DEPTH UNAVAILABLE'
                       : _depthEstimator == null
                       ? 'DEPTH LOADING'
-                      : 'METRIC DEPTH  •  OUTDOOR',
+                      : 'METRIC DEPTH  /  OUTDOOR',
                   _depthModelError != null
                       ? _red
                       : _depthEstimator == null
@@ -930,7 +932,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       return Center(
         child: Text(
           _starting
-              ? 'Starting camera and offline model?'
+              ? 'Starting camera and offline model...'
               : 'Point the camera at an object',
           style: const TextStyle(color: Colors.white54, fontSize: 12),
         ),
@@ -1001,7 +1003,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '${(track.confidence * 100).round()}% confidence  ?  ESTIMATED',
+                          '${(track.confidence * 100).round()}% confidence  |  ESTIMATED',
                           style: const TextStyle(
                             color: Colors.white54,
                             fontSize: 9,
@@ -1144,10 +1146,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   }
 
   String _formatDistance(double? distance) =>
-      distance == null ? 'â€”' : '${distance.toStringAsFixed(1)} m';
+      distance == null ? '--' : '${distance.toStringAsFixed(1)} m';
 
   String _formatDimension(double? dimension) =>
-      dimension == null ? 'â€”' : '${dimension.toStringAsFixed(2)} m';
+      dimension == null ? '--' : '${dimension.toStringAsFixed(2)} m';
 }
 
 class _DetectionOverlay extends StatelessWidget {
