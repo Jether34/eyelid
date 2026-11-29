@@ -84,6 +84,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   int _frameWidth = 640;
   int _frameHeight = 480;
   int _rotationDegrees = 0;
+  int _landscapePreviewQuarterTurns = 3;
   int _nextTrackId = 1;
   int _selectedTrackId = -1;
   int _entered = 0;
@@ -179,6 +180,8 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
         (camera) => camera.lensDirection == CameraLensDirection.back,
         orElse: () => cameras.first,
       );
+      _landscapePreviewQuarterTurns =
+          ((360 - selectedCamera.sensorOrientation) % 360) ~/ 90;
       final controller = CameraController(
         selectedCamera,
         ResolutionPreset.medium,
@@ -187,7 +190,9 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       );
       _camera = controller;
       await controller.initialize();
-      await controller.lockCaptureOrientation(DeviceOrientation.landscapeLeft);
+      // Keep the platform camera aligned with the portrait-locked app. The
+      // preview is explicitly rotated into its landscape panel below.
+      await controller.lockCaptureOrientation(DeviceOrientation.portraitUp);
       if (!mounted) return;
       await controller.startImageStream(_onCameraFrame);
       _frameClock ??= Stopwatch()..start();
@@ -234,21 +239,12 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     }
   }
 
-  int _streamRotation(CameraController controller) {
-    final orientation =
-        controller.value.lockedCaptureOrientation ??
-        controller.value.deviceOrientation;
-    final deviceDegrees = switch (orientation) {
-      DeviceOrientation.portraitUp => 0,
-      DeviceOrientation.landscapeLeft => 90,
-      DeviceOrientation.portraitDown => 180,
-      DeviceOrientation.landscapeRight => 270,
-    };
-    final sensor = controller.description.sensorOrientation;
-    if (controller.description.lensDirection == CameraLensDirection.front) {
-      return (sensor + deviceDegrees) % 360;
-    }
-    return (sensor - deviceDegrees + 360) % 360;
+  int _streamRotation(CameraController controller, CameraImage image) {
+    if (image.width >= image.height) return 0;
+    // Some Android cameras deliver image-stream buffers in portrait order.
+    // Rotate those back to the same sensor-native landscape frame used by the
+    // explicitly rotated preview.
+    return (360 - controller.description.sensorOrientation) % 360;
   }
 
   void _onCameraFrame(CameraImage image) {
@@ -269,7 +265,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
       _processingFrame = false;
       return;
     }
-    _rotationDegrees = _streamRotation(controller);
+    _rotationDegrees = _streamRotation(controller, image);
     try {
       final pixels = _toRgba(image);
       if (_depthModelError == null &&
@@ -1002,7 +998,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
         fit: StackFit.expand,
         children: [
           if (controller?.value.isInitialized == true)
-            CameraPreview(controller!)
+            RotatedBox(
+              quarterTurns: _landscapePreviewQuarterTurns,
+              child: CameraPreview(controller!),
+            )
           else
             const Center(
               child: Icon(Icons.videocam, color: Colors.white24, size: 40),
