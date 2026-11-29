@@ -65,6 +65,7 @@ flutter:
   assets:
     - assets/mediapipe/
     - assets/depth/
+    - assets/trained/
 
 hooks:
   user_defines:

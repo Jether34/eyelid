@@ -8,7 +8,9 @@ Download the ARM64 APK from the [GitHub Releases page](https://github.com/Jether
 
 ## Live scan and measurement limits
 
-The app uses two bundled, offline models. MediaPipe EfficientDet-Lite0 detects common COCO objects. Depth Anything V2 Metric (VKITTI-Small) estimates metric depth from the color camera image. The depth model is trained for outdoor driving scenes; indoor readings and difficult lighting or occlusion can be inaccurate. The live distance is inferred from the median predicted depth inside each detection box. Dimensions are derived from the box and camera focal scale, so tap **Calibrate** and enter a known object height and distance before relying on size estimates. Box edges are not object surface measurements, so dimensions remain approximate. The detector recognizes common COCO categories, not every possible object. A single RGB image cannot reveal an object's weight.
+The app uses MediaPipe EfficientDet-Lite0 for common COCO objects and Depth Anything V2 Metric (VKITTI-Small) for meter-valued depth. It can also load an optional VOC-trained MediaPipe detector from `assets/trained/voc_object_detector.tflite`; when present, it fuses same-frame predictions with COCO and suppresses overlapping duplicates. COCO remains active for broad category coverage. The v9 Kaggle run did not export a model; the next run is configured to install its missing `pycocotools` dependency. Until a trained `.tflite` is available, the optional detector stays off.
+
+The depth model is trained for outdoor driving scenes; indoor readings and difficult lighting or occlusion can be inaccurate. The live distance is inferred from median predicted depth inside each detection box. Dimensions are derived from the box and camera focal scale, so tap **Calibrate** and enter a known object height and distance before relying on size estimates. Box edges are not object surface measurements, so dimensions remain approximate. A single RGB image cannot reveal an object's weight.
 
 ## Build from source
 
@@ -23,7 +25,7 @@ APK output: `build/app/outputs/flutter-apk/app-release.apk`.
 
 ## Kaggle training workflow
 
-`training/train_on_kaggle.ipynb` uses the Kaggle PASCAL VOC 2012 dataset (`gopalbhattrai/pascal-voc-2012-dataset`) and TensorFlow Lite Model Maker to fine-tune an EfficientDet-Lite0 detector. It creates a Python 3.9 environment because the pinned Model Maker dependency stack requires older ScaNN wheels. The notebook exports `object_detector.tflite` and labels after evaluation. Dataset terms and licensing must be followed.
+`training/train_on_kaggle.ipynb` uses the Kaggle PASCAL VOC 2012 dataset (`gopalbhattrai/pascal-voc-2012-dataset`) and TensorFlow Lite Model Maker to fine-tune an EfficientDet-Lite0 detector. It creates a Python 3.9 environment because the pinned Model Maker dependency stack requires older ScaNN wheels, and installs `pycocotools` for the trainer's COCO evaluation callback. The notebook exports `object_detector.tflite` and labels after evaluation. Dataset terms and licensing must be followed.
 
 A Kaggle API token was configured locally at `%USERPROFILE%\.kaggle\field_measure_kaggle_token.json`; that credential file is outside this repository. The VOC fine-tuning notebook was submitted, but no output model was verified. It is not part of the live depth pipeline. The installed app uses the upstream COCO detector and the separately pretrained metric depth model described below.
 

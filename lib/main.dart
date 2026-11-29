@@ -64,8 +64,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     with WidgetsBindingObserver {
   CameraController? _camera;
   ObjectDetector? _detector;
+  ObjectDetector? _trainedDetector;
   MetricDepthEstimator? _depthEstimator;
   StreamSubscription<ObjectDetectorResult>? _resultSubscription;
+  StreamSubscription<ObjectDetectorResult>? _trainedResultSubscription;
   Timer? _clockTimer;
   Stopwatch? _frameClock;
   DateTime _now = DateTime.now();
@@ -77,6 +79,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   bool _depthProcessing = false;
   String? _depthModelError;
   int _lastSubmittedMs = -1;
+  int _lastTrainedSubmittedMs = -10000;
   int _lastDepthSubmittedMs = -10000;
   int _frameWidth = 640;
   int _frameHeight = 480;
@@ -88,6 +91,9 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
   double? _focalFraction;
   List<_ObjectTrack> _tracks = <_ObjectTrack>[];
   Map<int, double> _depthMetersById = <int, double>{};
+  final Map<int, ObjectDetectorResult> _cocoResultsByTimestamp = {};
+  final Map<int, ObjectDetectorResult> _trainedResultsByTimestamp = {};
+  String? _lastFusionKey;
 
   static const _calibrationKey = 'camera_focal_fraction_v1';
 
@@ -121,11 +127,39 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
           ),
         );
         _resultSubscription = _detector!.results.listen(
-          _onResult,
+          _onCocoResult,
           onError: (Object error) {
             if (mounted) setState(() => _error = 'Detector error: $error');
           },
         );
+      }
+
+      if (_trainedDetector == null) {
+        try {
+          final trainedAsset = await rootBundle.load(
+            'assets/trained/voc_object_detector.tflite',
+          );
+          final trainedBytes = trainedAsset.buffer.asUint8List(
+            trainedAsset.offsetInBytes,
+            trainedAsset.lengthInBytes,
+          );
+          _trainedDetector = await ObjectDetector.create(
+            ObjectDetectorOptions(
+              modelBytes: trainedBytes,
+              runningMode: RunningMode.liveStream,
+              scoreThreshold: 0.35,
+              maxResults: 20,
+            ),
+          );
+          _trainedResultSubscription = _trainedDetector!.results.listen(
+            _onTrainedResult,
+            onError: (Object error) =>
+                debugPrint('Supplementary VOC detector error: $error'),
+          );
+        } catch (error) {
+          // The COCO detector remains available until a trained asset is added.
+          debugPrint('Supplementary VOC detector not loaded: $error');
+        }
       }
 
       if (_depthEstimator == null && _depthModelError == null) {
@@ -246,16 +280,26 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
           _estimateDepth(pixels, image.width, image.height, _rotationDegrees),
         );
       }
+      final visionImage = VisionImage.fromPixels(
+        pixels: pixels,
+        width: image.width,
+        height: image.height,
+        format: VisionPixelFormat.rgba,
+      );
       _detector!.detectAsync(
-        VisionImage.fromPixels(
-          pixels: pixels,
-          width: image.width,
-          height: image.height,
-          format: VisionPixelFormat.rgba,
-        ),
+        visionImage,
         timestampMilliseconds: timestamp,
         rotationDegrees: _rotationDegrees,
       );
+      if (_trainedDetector != null &&
+          timestamp - _lastTrainedSubmittedMs >= 500) {
+        _lastTrainedSubmittedMs = timestamp;
+        _trainedDetector!.detectAsync(
+          visionImage,
+          timestampMilliseconds: timestamp,
+          rotationDegrees: _rotationDegrees,
+        );
+      }
     } catch (error) {
       if (mounted) {
         setState(() => _error = 'Could not read camera frame: $error');
@@ -389,27 +433,182 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     return samples[samples.length ~/ 2];
   }
 
-  void _onResult(ObjectDetectorResult result) {
-    final detections = result.detections
-        .where((detection) => detection.categories.isNotEmpty)
-        .toList(growable: false);
+  void _onCocoResult(ObjectDetectorResult result) {
+    _storeResult(_cocoResultsByTimestamp, result);
+    _refreshFusedResults();
+  }
+
+  void _onTrainedResult(ObjectDetectorResult result) {
+    _storeResult(_trainedResultsByTimestamp, result);
+    _refreshFusedResults();
+  }
+
+  void _storeResult(
+    Map<int, ObjectDetectorResult> results,
+    ObjectDetectorResult result,
+  ) {
+    final timestamp = result.timestampMilliseconds;
+    if (timestamp == null) return;
+    results[timestamp] = result;
+    while (results.length > 12) {
+      results.remove(results.keys.reduce(math.min));
+    }
+    final newestTimestamp = <int>[
+      ..._cocoResultsByTimestamp.keys,
+      ..._trainedResultsByTimestamp.keys,
+    ].fold<int>(timestamp, math.max);
+    _cocoResultsByTimestamp.removeWhere(
+      (time, _) => time < newestTimestamp - 1500,
+    );
+    _trainedResultsByTimestamp.removeWhere(
+      (time, _) => time < newestTimestamp - 1500,
+    );
+  }
+
+  void _refreshFusedResults() {
+    if (_cocoResultsByTimestamp.isEmpty && _trainedResultsByTimestamp.isEmpty) {
+      return;
+    }
+
+    ObjectDetectorResult? bestCoco;
+    ObjectDetectorResult? bestTrained;
+    var bestPairTimestamp = -1;
+    var bestPairDifference = 1 << 30;
+    for (final coco in _cocoResultsByTimestamp.values) {
+      final cocoTimestamp = coco.timestampMilliseconds!;
+      for (final trained in _trainedResultsByTimestamp.values) {
+        final trainedTimestamp = trained.timestampMilliseconds!;
+        final difference = (cocoTimestamp - trainedTimestamp).abs();
+        final pairTimestamp = math.min(cocoTimestamp, trainedTimestamp);
+        if (difference <= 250 &&
+            (pairTimestamp > bestPairTimestamp ||
+                (pairTimestamp == bestPairTimestamp &&
+                    difference < bestPairDifference))) {
+          bestCoco = coco;
+          bestTrained = trained;
+          bestPairTimestamp = pairTimestamp;
+          bestPairDifference = difference;
+        }
+      }
+    }
+
+    final latestCoco = _cocoResultsByTimestamp.values.isEmpty
+        ? null
+        : _cocoResultsByTimestamp.values.reduce(
+            (a, b) =>
+                a.timestampMilliseconds! > b.timestampMilliseconds! ? a : b,
+          );
+    final latestTrained = _trainedResultsByTimestamp.values.isEmpty
+        ? null
+        : _trainedResultsByTimestamp.values.reduce(
+            (a, b) =>
+                a.timestampMilliseconds! > b.timestampMilliseconds! ? a : b,
+          );
+    final isPair = bestCoco != null && bestTrained != null;
+    final coco = isPair
+        ? bestCoco
+        : latestTrained == null ||
+              (latestCoco != null &&
+                  latestCoco.timestampMilliseconds! >=
+                      latestTrained.timestampMilliseconds!)
+        ? latestCoco
+        : null;
+    final trained = isPair
+        ? bestTrained
+        : latestCoco == null ||
+              (latestTrained != null &&
+                  latestTrained.timestampMilliseconds! >
+                      latestCoco.timestampMilliseconds!)
+        ? latestTrained
+        : null;
+    if (coco == null && trained == null) return;
+
+    final cocoTimestamp = coco?.timestampMilliseconds ?? -1;
+    final trainedTimestamp = trained?.timestampMilliseconds ?? -1;
+    final key = isPair
+        ? 'coco:$cocoTimestamp:trained:$trainedTimestamp'
+        : coco != null
+        ? 'coco:$cocoTimestamp'
+        : 'trained:$trainedTimestamp';
+    if (_lastFusionKey == key) return;
+    _lastFusionKey = key;
+
+    final fused = <_DetectionCandidate>[];
+    if (isPair) {
+      fused.addAll(_candidatesFrom(coco!, isTrained: false));
+      for (final candidate in _candidatesFrom(trained!, isTrained: true)) {
+        var matchIndex = -1;
+        var bestOverlap = 0.48;
+        for (var i = 0; i < fused.length; i++) {
+          final overlap = _intersectionOverUnion(fused[i].box, candidate.box);
+          if (overlap > bestOverlap) {
+            bestOverlap = overlap;
+            matchIndex = i;
+          }
+        }
+        if (matchIndex < 0) {
+          fused.add(candidate);
+          continue;
+        }
+
+        final existing = fused[matchIndex];
+        if (existing.label == candidate.label ||
+            (candidate.isTrained &&
+                candidate.confidence >= existing.confidence + 0.08)) {
+          fused[matchIndex] = candidate.confidence >= existing.confidence
+              ? candidate
+              : existing;
+        }
+      }
+    } else if (cocoTimestamp >= trainedTimestamp && coco != null) {
+      fused.addAll(_candidatesFrom(coco, isTrained: false));
+    } else if (trained != null) {
+      fused.addAll(_candidatesFrom(trained, isTrained: true));
+    }
+    _updateTracks(fused);
+  }
+
+  List<_DetectionCandidate> _candidatesFrom(
+    ObjectDetectorResult result, {
+    required bool isTrained,
+  }) => [
+    for (final detection in result.detections)
+      if (detection.categories.isNotEmpty)
+        _DetectionCandidate(
+          box: Rect.fromLTWH(
+            detection.boundingBox.left.toDouble(),
+            detection.boundingBox.top.toDouble(),
+            detection.boundingBox.width.toDouble(),
+            detection.boundingBox.height.toDouble(),
+          ),
+          label: _canonicalLabel(
+            detection.categories.first.categoryName?.toLowerCase() ?? 'object',
+          ),
+          confidence: detection.categories.first.score,
+          isTrained: isTrained,
+        ),
+  ];
+
+  String _canonicalLabel(String label) => switch (label.replaceAll(' ', '')) {
+    'aeroplane' => 'airplane',
+    'diningtable' => 'dining table',
+    'motorbike' => 'motorcycle',
+    'pottedplant' => 'potted plant',
+    'sofa' => 'couch',
+    'tvmonitor' => 'tv',
+    _ => label,
+  };
+
+  void _updateTracks(List<_DetectionCandidate> detections) {
     final oldTracks = [..._tracks];
     final usedIds = <int>{};
     final updated = <_ObjectTrack>[];
     final sortedDetections = [...detections]
-      ..sort(
-        (a, b) => b.categories.first.score.compareTo(a.categories.first.score),
-      );
+      ..sort((a, b) => b.confidence.compareTo(a.confidence));
 
-    for (final detection in sortedDetections) {
-      final category = detection.categories.first;
-      final label = category.categoryName?.toLowerCase() ?? 'object';
-      final box = Rect.fromLTWH(
-        detection.boundingBox.left.toDouble(),
-        detection.boundingBox.top.toDouble(),
-        detection.boundingBox.width.toDouble(),
-        detection.boundingBox.height.toDouble(),
-      );
+    for (final candidate in sortedDetections) {
+      final label = candidate.label;
+      final box = candidate.box;
       _ObjectTrack? match;
       var bestIou = 0.18;
       for (final candidate in oldTracks) {
@@ -427,7 +626,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
           id: _nextTrackId++,
           label: label,
           box: box,
-          confidence: category.score,
+          confidence: candidate.confidence,
           previousLineY: _displayRect(box).center.dy / _displayHeight,
         );
       } else {
@@ -440,7 +639,7 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
         }
         match
           ..box = box
-          ..confidence = category.score
+          ..confidence = candidate.confidence
           ..missedFrames = 0
           ..previousLineY = lineY;
       }
@@ -630,8 +829,10 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
     WidgetsBinding.instance.removeObserver(this);
     _clockTimer?.cancel();
     unawaited(_resultSubscription?.cancel());
+    unawaited(_trainedResultSubscription?.cancel());
     unawaited(_stopCamera());
     unawaited(_detector?.dispose());
+    unawaited(_trainedDetector?.dispose());
     unawaited(_depthEstimator?.close());
     if (!kIsWeb) {
       unawaited(
@@ -830,6 +1031,12 @@ class _LiveMeasureScreenState extends State<LiveMeasureScreen>
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 _cameraBadge(Icons.wifi_off, 'OFFLINE', Colors.white),
+                const SizedBox(height: 5),
+                _cameraBadge(
+                  Icons.layers,
+                  _trainedDetector == null ? 'COCO DETECTOR' : 'COCO + VOC',
+                  _trainedDetector == null ? _cyan : _lime,
+                ),
                 const SizedBox(height: 5),
                 _cameraBadge(
                   Icons.straighten,
@@ -1328,6 +1535,20 @@ class _DetectionPainter extends CustomPainter {
       oldDelegate.frameWidth != frameWidth ||
       oldDelegate.frameHeight != frameHeight ||
       oldDelegate.focalFraction != focalFraction;
+}
+
+class _DetectionCandidate {
+  const _DetectionCandidate({
+    required this.box,
+    required this.label,
+    required this.confidence,
+    required this.isTrained,
+  });
+
+  final Rect box;
+  final String label;
+  final double confidence;
+  final bool isTrained;
 }
 
 class _ObjectTrack {
